@@ -11,6 +11,7 @@ import sys
 import os
 import re
 import time
+import binascii
 import struct
 import argparse
 import queue
@@ -21,14 +22,18 @@ EXTCAP_VERSION = "2.0.0"
 # Wireshark BLE DLT 256
 DLT_BLUETOOTH_LE_LL_WITH_PHDR = 256
 
-# Binary frame headers. v2 (0x53BF): magic(2) type(1) flags(1) ch(1) rssi(1) len(2) seq(2)
-# ts_us(8) aa(4) pdu_hdr(1) cte_info(1) = 24 B. v1 (0x53BE): 18 B with 32-bit ts, no seq.
-SNIFFER_BIN_MAGIC = 0x53BF
-SNIFFER_BIN_MAGIC_V1 = 0x53BE
+# v3 frame on the wire: COBS(header + payload + CRC16) + 0x00 delimiter.
+# Header (0x53C0): magic(2) type(1) flags(1) ch(1) rssi(1) len(2) seq(2) ts_us(8) aa(4)
+# pdu_hdr(1) cte_info(1) = 24 B. CRC16 is CRC-16/CCITT-FALSE (poly 0x1021, seed 0xFFFF)
+# over header + payload, little-endian. Raw v2 (0x53BF) firmware is not supported.
+SNIFFER_BIN_MAGIC = 0x53C0
 BIN_HDR_FORMAT = "<HBBBbHHQIBB"
 BIN_HDR_SIZE = 24
-BIN_HDR_V1_FORMAT = "<HBBBbHIIBB"
-BIN_HDR_V1_SIZE = 18
+BIN_PAYLOAD_MAX = 260
+BIN_CRC_SIZE = 2
+BIN_CRC_SEED = 0xFFFF
+# Longest encoded chunk: COBS adds 1 byte per 254, plus slack
+COBS_CHUNK_MAX = BIN_HDR_SIZE + BIN_PAYLOAD_MAX + BIN_CRC_SIZE + 4
 FLAG_CTE = 0x20
 MAX_PKT_TYPE = 11
 
@@ -83,38 +88,52 @@ _ADV_A_AT_0 = (0x00, 0x01, 0x02, 0x04, 0x06)
 _ADV_A_AT_6 = (0x03, 0x05)
 
 
+def cobs_decode(data):
+    """Decode one COBS chunk without its 0x00 delimiter. Return None when it is malformed."""
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        code = data[i]
+        end = i + code
+        if code == 0 or end > n:
+            return None
+        out += data[i + 1:end]
+        i = end
+        if code < 0xFF and i < n:
+            out.append(0)
+    return bytes(out)
+
+
+def decode_bin_frame(raw):
+    """Check CRC and header of one decoded frame. Return the frame dict or None."""
+    if raw is None or len(raw) < BIN_HDR_SIZE + BIN_CRC_SIZE:
+        return None
+    body = raw[:-BIN_CRC_SIZE]
+    if binascii.crc_hqx(body, BIN_CRC_SEED) != struct.unpack_from("<H", raw, len(body))[0]:
+        return None
+    _m, pkt_type, flags, ch, rssi, p_len, seq, ts_us, aa, pdu_hdr, cte_info = \
+        struct.unpack_from(BIN_HDR_FORMAT, body, 0)
+    if (_m != SNIFFER_BIN_MAGIC or p_len != len(body) - BIN_HDR_SIZE
+            or p_len > BIN_PAYLOAD_MAX or pkt_type > MAX_PKT_TYPE or ch > 39):
+        return None
+    # PCAP seconds are uint32
+    if ts_us // 1000000 > 0xFFFFFFFF:
+        return None
+    return dict(pkt_type=pkt_type, flags=flags, ch=ch, rssi=rssi, seq=seq, ts_us=ts_us,
+                aa=aa, pdu_hdr=pdu_hdr, cte_info=cte_info, payload=bytes(body[BIN_HDR_SIZE:]))
+
+
 def parse_bin_frame(buf):
     """Return (frame, consumed). frame is None with consumed=0 when more bytes are needed,
-    or None with consumed>0 when bytes must be dropped to resync."""
-    if len(buf) < 2:
-        return None, 0
-    magic = struct.unpack_from("<H", buf, 0)[0]
-    if magic == SNIFFER_BIN_MAGIC:
-        if len(buf) < BIN_HDR_SIZE:
-            return None, 0
-        _m, pkt_type, flags, ch, rssi, p_len, seq, ts_us, aa, pdu_hdr, cte_info = \
-            struct.unpack_from(BIN_HDR_FORMAT, buf, 0)
-        hdr_size = BIN_HDR_SIZE
-    elif magic == SNIFFER_BIN_MAGIC_V1:
-        if len(buf) < BIN_HDR_V1_SIZE:
-            return None, 0
-        _m, pkt_type, flags, ch, rssi, p_len, ts_us, aa, pdu_hdr, _r = \
-            struct.unpack_from(BIN_HDR_V1_FORMAT, buf, 0)
-        seq, cte_info, hdr_size = None, 0, BIN_HDR_V1_SIZE
-    else:
-        return None, 1
-    if p_len > 260 or pkt_type > MAX_PKT_TYPE or ch > 39:
-        return None, 1
-    # PCAP seconds are uint32. A torn USB read can look like a header whose
-    # timestamp does not fit; drop one byte and resync instead of aborting.
-    if ts_us // 1000000 > 0xFFFFFFFF:
-        return None, 1
-    if len(buf) < hdr_size + p_len:
-        return None, 0
-    frame = dict(pkt_type=pkt_type, flags=flags, ch=ch, rssi=rssi, seq=seq, ts_us=ts_us,
-                 aa=aa, pdu_hdr=pdu_hdr, cte_info=cte_info,
-                 payload=bytes(buf[hdr_size:hdr_size + p_len]))
-    return frame, hdr_size + p_len
+    or None with consumed>0 when a chunk was dropped. A chunk ends at 0x00, so a corrupt
+    or non-frame chunk (such as the AT+VERSION reply) is dropped whole."""
+    idx = buf.find(b"\x00")
+    if idx < 0:
+        # No delimiter within a full chunk: the stream is garbage, drop it
+        return (None, len(buf)) if len(buf) > COBS_CHUNK_MAX else (None, 0)
+    if idx > COBS_CHUNK_MAX:
+        return None, idx + 1
+    return decode_bin_frame(cobs_decode(bytes(buf[:idx]))), idx + 1
 
 
 def build_ll_body(frame):
@@ -1090,8 +1109,8 @@ _PCAP_FLUSH_EVERY = 64
 def emit_pcap_frames(fifo_out, recv_buf, clock, ui, seq_state):
     """Write every complete frame in recv_buf. Leave a partial frame in the buffer.
 
-    Resync matches AuTerm live_pcap/iter_frames: never wipe a trailing partial
-    frame when the next magic is not in the buffer yet.
+    Frames are COBS chunks ended by 0x00, so a bad chunk is dropped whole and the
+    next frame starts right after its delimiter.
 
     Batches fifo flushes — per-packet flush to the Wireshark named pipe blocks the
     USB reader and is the main cause of realtime ATT loss vs offline file capture.
@@ -1102,11 +1121,11 @@ def emit_pcap_frames(fifo_out, recv_buf, clock, ui, seq_state):
         if frame is None:
             if consumed == 0:
                 break
-            idx = min((i for i in (recv_buf.find(struct.pack("<H", m), 1)
-                                   for m in (SNIFFER_BIN_MAGIC, SNIFFER_BIN_MAGIC_V1))
-                       if i != -1), default=-1)
-            # Keep the last byte when no magic is found so a split 0x53BF can complete.
-            del recv_buf[:idx if idx != -1 else max(len(recv_buf) - 1, 0)]
+            # An empty chunk is just a delimiter. Before the first frame, the chunk is
+            # the tail of a frame cut by opening the port, not a link error.
+            if consumed > 1 and seq_state[0] is not None:
+                seq_state[2] += 1
+            del recv_buf[:consumed]
             continue
         del recv_buf[:consumed]
 
@@ -1181,7 +1200,7 @@ def capture_stream(fifo_path, port, target_mac=None, target_name=None, ltk=None,
         ctrl_thread.start()
     if ctrl_out is not None:
         ui.toolbar_ready()
-    seq_state = [None, 0]
+    seq_state = [None, 0, 0]
     try:
         filters = startup_filter_commands(target_name, target_mac)
         if not filters:
@@ -1282,6 +1301,8 @@ def capture_stream(fifo_path, port, target_mac=None, target_name=None, ltk=None,
         if lost:
             # Toolbar Log / warn dialog — not stderr (Nordic avoids extcap pipe errors).
             ui.log("%d sniffer frame(s) missing by sequence" % lost, level="warn")
+        if seq_state[2]:
+            ui.log("%d corrupt frame(s) dropped by CRC/COBS check" % seq_state[2], level="warn")
         ui.stop_follow()
         stop.set()
         if ctrl_in is not None:
